@@ -1,16 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.1.5
 
-- Keep socket failures and timeouts during STARTTLS retryable so automatic
-  reconnection can recover after a server interruption. `TlsException.cause`
-  preserves the original transport failure. Certificate, TLS policy, and
-  unknown handshake failures remain permanent.
-- Preserve nested XMPP error classifications, apply the connection timeout to
-  STARTTLS handshakes, and stop reconnecting after direct-TLS trust failures.
-- Fence late TLS upgrades after transport closure and retry dart:io's known
-  peer-termination handshake error, including across SRV candidates.
-
+- Keep transient TLS failures retryable during STARTTLS, direct-TLS reconnects,
+  and SRV candidate fallback so recovery continues after a server interruption.
+- Preserve original and nested TLS failure causes. Certificate, TLS policy,
+  and unknown handshake failures remain permanent.
+- Apply the connection timeout to STARTTLS handshakes and prevent late TLS
+  completion from reopening a closed transport.
 - Finalize transport shutdown after socket cleanup errors without waiting for
   paused incoming listeners. Abort socket drains that stall beyond two seconds.
 
