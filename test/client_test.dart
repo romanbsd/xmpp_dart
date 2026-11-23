@@ -1,9 +1,12 @@
+import 'dart:async';
+import 'dart:io' show HandshakeException, SocketException;
+
 import 'package:test/test.dart';
 import 'package:xmpp_dart/src/connection.dart';
 import 'package:xmpp_dart/src/stream_management.dart';
 import 'package:xmpp_dart/src/transport.dart';
 import 'package:xmpp_dart/src/xml.dart';
-import 'package:xmpp_dart/xmpp_dart.dart' show ReconnectException, XmppClient;
+import 'package:xmpp_dart/xmpp_dart.dart' show ReconnectException, SaslException, TlsException, XmppClient, XmppState;
 
 import 'support/fake_transport.dart';
 
@@ -23,7 +26,227 @@ const _bindResult =
     "<bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'>"
     '<jid>alice@ex/res</jid></bind></iq>';
 
+Future<void> _startTls(FakeTransport t) async {
+  t.deliver(_features("<starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>"));
+  await pump();
+  t.deliver("<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>");
+  await pump();
+}
+
+Future<void> _login(FakeTransport t, {bool starttls = true}) async {
+  if (starttls) {
+    await _startTls(t);
+    expect(t.tlsUpgraded, isTrue);
+  }
+  t.deliver(_features(_plain));
+  await pump();
+  t.deliver("<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>");
+  await pump();
+  t.deliver(_features(''));
+  await pump();
+  t.deliver(_bindResult);
+  await pump();
+}
+
+Future<T> _deadline<T>(Future<T> future, String milestone) => future.timeout(
+  const Duration(seconds: 5),
+  onTimeout: () => throw TimeoutException('Timed out waiting for $milestone'),
+);
+
 void main() {
+  for (final entry in <String, Object>{
+    'socket reset': const SocketException('Connection reset by peer'),
+    'peer handshake termination': const HandshakeException('Connection terminated during handshake'),
+    'upgrade timeout': TimeoutException('TLS upgrade timed out'),
+    'wrapped socket reset': TlsException('TLS interrupted', cause: const SocketException('Connection reset')),
+  }.entries) {
+    test('auto-reconnect survives a TLS ${entry.key} and reaches online again', () async {
+      final transports = <FakeTransport>[];
+      final failedDial = Completer<FakeTransport>();
+      final recoveredDial = Completer<FakeTransport>();
+      final client = XmppClient(
+        host: 'ex',
+        domain: 'ex',
+        username: 'alice',
+        password: 'secret',
+        autoReconnect: true,
+        reconnectBase: Duration.zero,
+        transportFactory: (host, port, {secure = false}) async {
+          if (transports.length >= 3) throw SaslException('Unexpected extra TLS reconnect attempt');
+          final t = FakeTransport();
+          transports.add(t);
+          if (transports.length == 2) {
+            t.tlsError = entry.value;
+            failedDial.complete(t);
+          }
+          if (transports.length == 3) recoveredDial.complete(t);
+          return t;
+        },
+      );
+      addTearDown(client.close);
+      final errors = <Object>[];
+      final states = <XmppState>[];
+      final errorSub = client.errors.listen(errors.add);
+      final stateSub = client.states.listen(states.add);
+      addTearDown(errorSub.cancel);
+      addTearDown(stateSub.cancel);
+
+      final initial = client.connect();
+      await pump();
+      await _login(transports.single);
+      await initial;
+      transports.first.drop();
+      await _startTls(await _deadline(failedDial.future, 'failed TLS dial'));
+      final recovered = await _deadline(recoveredDial.future, 'TLS recovery dial');
+      await _login(recovered);
+      expect(transports[1].closed, isTrue);
+      expect(transports[1].writes.any((w) => w.contains('<auth')), isFalse);
+      expect(states.where((state) => state == XmppState.online), hasLength(2));
+      expect(client.jid.toString(), 'alice@ex/res');
+      expect(errors, isEmpty);
+      expect(transports, hasLength(3));
+    });
+  }
+
+  for (final entry in <String, Object>{
+    'certificate rejection': const HandshakeException('Certificate verification failed'),
+    'TLS policy failure': TlsException('Pinned certificate changed'),
+  }.entries) {
+    test('auto-reconnect stops after a TLS ${entry.key}', () async {
+      final transports = <FakeTransport>[];
+      final failedDial = Completer<FakeTransport>();
+      final stopped = Completer<ReconnectException>();
+      final client = XmppClient(
+        host: 'ex',
+        domain: 'ex',
+        username: 'alice',
+        password: 'secret',
+        autoReconnect: true,
+        reconnectBase: Duration.zero,
+        transportFactory: (host, port, {secure = false}) async {
+          if (transports.length >= 2) throw SaslException('Unexpected retry after permanent TLS failure');
+          final t = FakeTransport();
+          transports.add(t);
+          if (transports.length == 2) {
+            t.tlsError = entry.value;
+            failedDial.complete(t);
+          }
+          return t;
+        },
+      );
+      addTearDown(client.close);
+      final errors = <Object>[];
+      final sub = client.errors.listen((error) {
+        errors.add(error);
+        if (error is ReconnectException && !stopped.isCompleted) stopped.complete(error);
+      });
+      addTearDown(sub.cancel);
+      final initial = client.connect();
+      await pump();
+      await _login(transports.single);
+      await initial;
+      transports.first.drop();
+      await _startTls(await _deadline(failedDial.future, 'failed TLS dial'));
+      await _deadline(stopped.future, 'permanent TLS reconnect stop');
+      expect(transports, hasLength(2));
+      expect(
+        errors.whereType<ReconnectException>().single.cause,
+        isA<TlsException>().having((e) => e.cause, 'cause', same(entry.value)),
+      );
+      expect(transports[1].closed, isTrue);
+      expect(transports[1].writes.any((w) => w.contains('<auth')), isFalse);
+    });
+  }
+
+  for (final entry in <String, Object>{
+    'socket reset': const SocketException('Connection reset by peer'),
+    'peer handshake termination': const HandshakeException('Connection terminated during handshake'),
+  }.entries) {
+    test('direct TLS reconnect recovers after a ${entry.key}', () async {
+      final first = FakeTransport();
+      final recovered = FakeTransport();
+      final recoveredDial = Completer<FakeTransport>();
+      final secureFlags = <bool>[];
+      var attempts = 0;
+      final client = XmppClient(
+        host: 'ex',
+        domain: 'ex',
+        username: 'alice',
+        password: 'secret',
+        tls: TlsMode.direct,
+        autoReconnect: true,
+        reconnectBase: Duration.zero,
+        transportFactory: (host, port, {secure = false}) async {
+          secureFlags.add(secure);
+          attempts++;
+          if (attempts == 1) return first;
+          if (attempts == 2) throw entry.value;
+          if (attempts > 3) throw SaslException('Unexpected extra direct TLS attempt');
+          recoveredDial.complete(recovered);
+          return recovered;
+        },
+      );
+      addTearDown(client.close);
+      final errors = <Object>[];
+      final states = <XmppState>[];
+      final errorSub = client.errors.listen(errors.add);
+      final stateSub = client.states.listen(states.add);
+      addTearDown(errorSub.cancel);
+      addTearDown(stateSub.cancel);
+      final initial = client.connect();
+      await pump();
+      await _login(first, starttls: false);
+      await initial;
+      first.drop();
+      await _login(await _deadline(recoveredDial.future, 'direct TLS recovery dial'), starttls: false);
+      expect(secureFlags, [true, true, true]);
+      expect(attempts, 3);
+      expect(states.where((state) => state == XmppState.online), hasLength(2));
+      expect(client.jid.toString(), 'alice@ex/res');
+      expect(errors, isEmpty);
+    });
+  }
+
+  test('direct TLS trust rejection stops automatic reconnection', () async {
+    final first = FakeTransport();
+    const rejected = HandshakeException('Certificate verification failed');
+    var attempts = 0;
+    final secureFlags = <bool>[];
+    final stopped = Completer<ReconnectException>();
+    final client = XmppClient(
+      host: 'ex',
+      domain: 'ex',
+      username: 'alice',
+      password: 'secret',
+      tls: TlsMode.direct,
+      autoReconnect: true,
+      reconnectBase: Duration.zero,
+      transportFactory: (host, port, {secure = false}) async {
+        secureFlags.add(secure);
+        if (++attempts == 1) return first;
+        if (attempts == 2) throw rejected;
+        // Bound a broken retry policy so this regression cannot leak a loop.
+        throw SaslException('Unexpected extra attempt');
+      },
+    );
+    addTearDown(client.close);
+    final errors = <Object>[];
+    final sub = client.errors.listen((error) {
+      errors.add(error);
+      if (error is ReconnectException && !stopped.isCompleted) stopped.complete(error);
+    });
+    addTearDown(sub.cancel);
+    final initial = client.connect();
+    await pump();
+    await _login(first, starttls: false);
+    await initial;
+    first.drop();
+    await _deadline(stopped.future, 'direct TLS trust rejection');
+    expect(secureFlags, [true, true]);
+    expect(attempts, 2);
+    expect(errors.whereType<ReconnectException>().single.cause, same(rejected));
+  });
+
   test('auto-reconnect resumes the SM session and replays queued stanzas', () async {
     final transports = <FakeTransport>[];
     Future<Transport> factory(String host, int port, {bool secure = false}) async {

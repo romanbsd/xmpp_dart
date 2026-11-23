@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:io' show HandshakeException, SocketException;
+
 import 'package:test/test.dart';
 import 'package:xmpp_dart/src/srv.dart';
 import 'package:xmpp_dart/src/transport.dart';
@@ -48,6 +51,11 @@ Future<void> _driveLogin(FakeTransport t, {bool starttls = false}) async {
   await pump();
   t.deliver(_bindResult);
 }
+
+Future<T> _deadline<T>(Future<T> future, String milestone) => future.timeout(
+  const Duration(seconds: 5),
+  onTimeout: () => throw TimeoutException('Timed out waiting for $milestone'),
+);
 
 void main() {
   test('connects to the first resolved SRV endpoint', () async {
@@ -109,6 +117,78 @@ void main() {
     expect(client.jid.toString(), 'alice@ex/res');
     await client.close();
   });
+
+  test('direct TLS peer termination falls through to the next SRV candidate', () async {
+    final live = FakeTransport();
+    final dialed = <String>[];
+    final client = XmppClient(
+      domain: 'ex',
+      username: 'alice',
+      password: 'secret',
+      transportFactory: (host, port, {secure = false}) async {
+        dialed.add(host);
+        if (host == 'dropped.ex') throw const HandshakeException('Connection terminated during handshake');
+        return live;
+      },
+      resolver: _FakeResolver([
+        const XmppEndpoint('dropped.ex', 5223, directTls: true, priority: 1),
+        const XmppEndpoint('live.ex', 5223, directTls: true, priority: 2),
+      ]),
+    );
+    addTearDown(client.close);
+    final connecting = client.connect();
+    final result = expectLater(connecting, completes);
+    await pump(8);
+    await _driveLogin(live);
+    await result;
+    expect(dialed, ['dropped.ex', 'live.ex']);
+    expect(client.jid.toString(), 'alice@ex/res');
+  });
+
+  for (final entry in <String, Object>{
+    'socket reset': const SocketException('Connection reset by peer'),
+    'peer handshake termination': const HandshakeException('Connection terminated during handshake'),
+    'timeout': TimeoutException('TLS upgrade timed out'),
+  }.entries) {
+    test('STARTTLS ${entry.key} falls through to the next SRV candidate', () async {
+      final failed = FakeTransport()..tlsError = entry.value;
+      final live = FakeTransport();
+      final failedDial = Completer<FakeTransport>();
+      final liveDial = Completer<FakeTransport>();
+      final dialed = <(String, int, bool)>[];
+      final client = XmppClient(
+        domain: 'ex',
+        username: 'alice',
+        password: 'secret',
+        transportFactory: (host, port, {secure = false}) async {
+          dialed.add((host, port, secure));
+          if (dialed.length > 2) throw SaslException('Unexpected extra SRV dial');
+          if (host == 'dropped.ex') {
+            failedDial.complete(failed);
+            return failed;
+          }
+          liveDial.complete(live);
+          return live;
+        },
+        resolver: _FakeResolver([
+          const XmppEndpoint('dropped.ex', 5222, directTls: false, priority: 1),
+          const XmppEndpoint('live.ex', 5223, directTls: true, priority: 2),
+        ]),
+      );
+      addTearDown(client.close);
+      final result = expectLater(_deadline(client.connect(), 'SRV login'), completes);
+      final first = await _deadline(failedDial.future, 'first STARTTLS candidate');
+      first.deliver(_features(_tlsFeature));
+      await pump();
+      first.deliver("<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>");
+      await _driveLogin(await _deadline(liveDial.future, 'SRV fallback candidate'));
+      await result;
+      expect(dialed, [('dropped.ex', 5222, false), ('live.ex', 5223, true)]);
+      expect(failed.closed, isTrue);
+      expect(failed.writes.any((w) => w.contains('<auth')), isFalse);
+      expect(client.jid.toString(), 'alice@ex/res');
+    });
+  }
 
   test('permanent failure on a candidate is not retried on the next', () async {
     final transports = <FakeTransport>[];

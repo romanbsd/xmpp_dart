@@ -1,3 +1,7 @@
+import 'dart:async';
+import 'dart:io' show HandshakeException, OSError, SocketException;
+
+import 'package:fake_async/fake_async.dart';
 import 'package:test/test.dart';
 import 'package:xmpp_dart/src/connection.dart';
 import 'package:xmpp_dart/src/errors.dart';
@@ -23,6 +27,17 @@ const _bindResult =
 
 XmppConnection _conn(FakeTransport t, TlsMode tls) =>
     XmppConnection(transport: t, domain: 'ex', username: 'alice', password: 'secret', tls: tls, ackInterval: null);
+
+class _StalledTlsTransport extends FakeTransport {
+  final upgrade = Completer<void>();
+  bool upgradeStarted = false;
+
+  @override
+  Future<void> upgradeTls(String host) {
+    upgradeStarted = true;
+    return upgrade.future;
+  }
+}
 
 void main() {
   group('STARTTLS semantics', () {
@@ -50,6 +65,126 @@ void main() {
       await pump();
       t.deliver(_bindResult);
       expect((await fut).toString(), 'alice@ex/r');
+    });
+
+    for (final entry in <String, Object>{
+      'socket reset': const SocketException('Connection reset by peer'),
+      'peer handshake termination': const HandshakeException('Connection terminated during handshake'),
+      'upgrade timeout': TimeoutException('TLS upgrade timed out'),
+      'wrapped socket reset': TlsException('TLS interrupted', cause: const SocketException('Connection reset')),
+    }.entries) {
+      test('${entry.key} during TLS upgrade stays retryable and closes transport', () async {
+        final t = FakeTransport()..tlsError = entry.value;
+        final result = expectLater(
+          _conn(t, TlsMode.starttls).connect(),
+          throwsA(
+            isA<TlsException>()
+                .having((e) => e.isPermanent, 'isPermanent', isFalse)
+                .having((e) => e.cause, 'cause', same(entry.value)),
+          ),
+        );
+        await pump();
+        t.deliver(_features(_tlsFeature));
+        await pump();
+        t.deliver("<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>");
+        await result;
+        expect(t.closed, isTrue);
+        expect(t.writes.any((w) => w.contains('<auth')), isFalse);
+      });
+    }
+
+    for (final entry in <String, Object>{
+      'certificate rejection': const HandshakeException('Certificate verification failed'),
+      'termination with error details': const HandshakeException(
+        'Connection terminated during handshake',
+        OSError('verification failure', 20),
+      ),
+      'unknown handshake failure': const HandshakeException('Unrecognized TLS failure'),
+      'explicit TLS policy failure': TlsException('Pinned certificate changed'),
+    }.entries) {
+      test('${entry.key} during TLS upgrade stays permanent', () async {
+        final t = FakeTransport()..tlsError = entry.value;
+        final result = expectLater(
+          _conn(t, TlsMode.starttls).connect(),
+          throwsA(
+            isA<TlsException>()
+                .having((e) => e.isPermanent, 'isPermanent', isTrue)
+                .having((e) => e.cause, 'cause', same(entry.value)),
+          ),
+        );
+        await pump();
+        t.deliver(_features(_tlsFeature));
+        await pump();
+        t.deliver("<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>");
+        await result;
+        expect(t.closed, isTrue);
+        expect(t.writes.any((w) => w.contains('<auth')), isFalse);
+      });
+    }
+
+    test('a stalled TLS upgrade times out, closes, and ignores late completion', () async {
+      final clock = FakeAsync();
+      late _StalledTlsTransport t;
+      late XmppConnection conn;
+      Object? failure;
+      var succeeded = false;
+      Future<void> flushUntil(bool Function() ready, String reason) async {
+        for (var turn = 0; turn < 1000; turn++) {
+          clock.flushMicrotasks();
+          if (ready()) return;
+          await Future<void>.delayed(Duration.zero);
+        }
+        clock.flushMicrotasks();
+        expect(ready(), isTrue, reason: reason);
+      }
+
+      clock.run((_) {
+        t = _StalledTlsTransport();
+        conn = XmppConnection(transport: t, domain: 'ex', username: 'alice', password: 'secret', ackInterval: null);
+        unawaited(
+          conn.connect().then<void>(
+            (_) {
+              succeeded = true;
+            },
+            onError: (Object error) {
+              failure = error;
+            },
+          ),
+        );
+      });
+      try {
+        clock.flushMicrotasks();
+        t.deliver(_features(_tlsFeature));
+        clock.flushMicrotasks();
+        t.deliver("<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>");
+        clock.flushMicrotasks();
+        await flushUntil(() => t.upgradeStarted || failure != null, 'TLS upgrade never started');
+        expect(failure, isNull);
+        expect(t.upgradeStarted, isTrue);
+        expect(t.closed, isFalse);
+        clock.elapse(conn.timeout);
+        // Stream cancellation can complete in its registration zone. Advance
+        // those event turns without advancing the virtual handshake deadline.
+        await flushUntil(() => failure != null || succeeded, 'TLS timeout teardown never completed');
+        expect(
+          failure,
+          isA<TlsException>()
+              .having((e) => e.isPermanent, 'isPermanent', isFalse)
+              .having((e) => e.cause, 'cause', isA<TimeoutException>()),
+        );
+        expect(t.closed, isTrue);
+        final writesAfterTeardown = t.writes.toList();
+        t.upgrade.complete();
+        clock.flushMicrotasks();
+        expect(succeeded, isFalse);
+        expect(t.writes, writesAfterTeardown, reason: 'late TLS completion must not resume negotiation');
+        expect(conn.state, XmppState.disconnected);
+        expect(t.writes.any((w) => w.contains('<auth')), isFalse);
+      } finally {
+        if (!t.upgrade.isCompleted) t.upgrade.complete();
+        await conn.close();
+        clock.flushMicrotasks();
+      }
     });
 
     test('handshake failure -> TlsException', () async {

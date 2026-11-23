@@ -1,9 +1,12 @@
 /// Error hierarchy for xmpp_dart.
 ///
 /// Every failure carries [isPermanent]: whether reconnecting could ever fix it.
-/// Auth failures, TLS failures and protocol violations are permanent; socket
-/// drops and timeouts are transient.
+/// Auth failures, TLS policy/trust failures and protocol violations are permanent;
+/// socket drops and timeouts are transient, including during a TLS upgrade.
 library;
+
+import 'dart:async';
+import 'dart:io' as io;
 
 abstract class XmppException implements Exception {
   final String message;
@@ -49,11 +52,19 @@ class SaslException extends XmppException {
 }
 
 /// A TLS/STARTTLS failure (not offered when required, handshake failure).
-/// Permanent — a config or trust problem won't fix itself on retry.
+/// Policy, trust and unknown handshake failures are permanent. Socket errors,
+/// timeouts and a peer terminating the handshake are transient.
 class TlsException extends XmppException {
-  TlsException(super.message);
+  TlsException(super.message, {this.cause});
+
+  /// The original transport failure, when the TLS upgrade threw.
+  final Object? cause;
+
   @override
-  bool get isPermanent => true;
+  bool get isPermanent => switch (cause) {
+    final XmppException inner => inner.isPermanent,
+    _ => !_isTransientTlsFailure(cause),
+  };
 }
 
 /// The peer violated the expected negotiation protocol (unexpected element,
@@ -88,6 +99,22 @@ class ReconnectException extends XmppException {
   bool get isPermanent => true;
 }
 
-/// Classifier used by [Reconnect]: permanent errors abort the retry loop;
-/// everything else (timeouts, socket errors) is treated as transient.
-bool isPermanentError(Object error) => error is XmppException && error.isPermanent;
+/// Classifier used by [Reconnect]: permanent errors abort the retry loop.
+/// Raw TLS failures from direct-TLS transports use the same policy as STARTTLS:
+/// trust, policy and unknown failures stop retries, while transport loss retries.
+bool isPermanentError(Object error) => switch (error) {
+  final XmppException xmpp => xmpp.isPermanent,
+  final io.TlsException tls => !_isTransientTlsFailure(tls),
+  _ => false,
+};
+
+// dart:io forwards native socket failures as SocketException. Its TLS OSError
+// codes come from BoringSSL, so interpreting those numbers as OS errno is unsafe.
+// See the SDK's runtime/bin/secure_socket_utils.cc (ThrowIOException).
+bool _isTransientTlsFailure(Object? error) => switch (error) {
+  io.SocketException() || TimeoutException() => true,
+  // dart:io emits this exact, detail-free error when the peer closes before
+  // the handshake finishes. Do not infer trust failures from broad substrings.
+  io.HandshakeException(message: 'Connection terminated during handshake', osError: null) => true,
+  _ => false,
+};

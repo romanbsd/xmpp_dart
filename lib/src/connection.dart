@@ -213,9 +213,9 @@ class XmppConnection {
       throw NegotiationException('expected <proceed/>, got <${proceed.name.local}>');
     }
     try {
-      await transport.upgradeTls(domain);
+      await transport.upgradeTls(domain).timeout(timeout);
     } catch (e) {
-      throw TlsException('TLS handshake failed: $e');
+      throw TlsException('TLS handshake failed: $e', cause: e);
     }
   }
 

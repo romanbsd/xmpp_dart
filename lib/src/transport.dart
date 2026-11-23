@@ -27,7 +27,11 @@ class TcpTransport implements Transport {
     _listen();
   }
 
+  static const _closeTimeout = Duration(seconds: 2);
+
   Socket _socket;
+  bool _closed = false;
+  Future<void>? _closing;
   StreamSubscription<List<int>>? _sub;
   final _incoming = StreamController<List<int>>();
   final _done = Completer<void>();
@@ -52,9 +56,14 @@ class TcpTransport implements Transport {
   }
 
   void _listen() {
+    if (_closed) return;
     _sub = _socket.listen(
-      _incoming.add,
-      onError: _incoming.addError,
+      (bytes) {
+        if (!_closed) _incoming.add(bytes);
+      },
+      onError: (Object error, StackTrace stack) {
+        if (!_closed) _incoming.addError(error, stack);
+      },
       onDone: () {
         if (!_done.isCompleted) _done.complete();
       },
@@ -66,25 +75,63 @@ class TcpTransport implements Transport {
   Stream<List<int>> get incoming => _incoming.stream;
 
   @override
-  void write(String data) => _socket.write(data);
+  void write(String data) {
+    if (_closed) throw StateError('Transport is closed');
+    _socket.write(data);
+  }
 
   @override
   Future<void> upgradeTls(String host) async {
     // SecureSocket.secure requires an active subscription on the plaintext
     // socket; canceling first causes the peer to drop the TLS handshake.
+    if (_closed) throw StateError('Transport is closed');
     final oldSub = _sub;
-    _sub = null;
-    _socket = await SecureSocket.secure(_socket, host: host, onBadCertificate: _onBadCertificate);
-    await oldSub?.cancel();
-    _listen();
+    try {
+      final secure = await SecureSocket.secure(_socket, host: host, onBadCertificate: _onBadCertificate);
+      if (_closed) {
+        secure.destroy();
+        throw StateError('Transport closed during TLS upgrade');
+      }
+      _socket = secure;
+      await oldSub?.cancel();
+      if (_closed) {
+        secure.destroy();
+        throw StateError('Transport closed during TLS upgrade');
+      }
+      _listen();
+    } catch (_) {
+      if (_closed) throw StateError('Transport closed during TLS upgrade');
+      rethrow;
+    }
   }
 
+  /// Gives buffered writes up to two seconds to drain, then aborts the socket.
   @override
-  Future<void> close() async {
-    await _sub?.cancel();
-    await _socket.close();
-    if (!_incoming.isClosed) await _incoming.close();
-    if (!_done.isCompleted) _done.complete();
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
+    _closed = true;
+    try {
+      try {
+        await _sub?.cancel();
+      } on IOException {
+        // A broken socket must not prevent the remaining cleanup.
+      } finally {
+        _sub = null;
+      }
+    } finally {
+      try {
+        await _socket.close().timeout(_closeTimeout);
+      } catch (error) {
+        _socket.destroy();
+        if (error is! IOException && error is! TimeoutException) rethrow;
+      } finally {
+        // Closing the connection must not wait for a paused incoming listener
+        // to consume its done event. The controller still delivers it on resume.
+        if (!_incoming.isClosed) unawaited(_incoming.close());
+        if (!_done.isCompleted) _done.complete();
+      }
+    }
   }
 
   @override
